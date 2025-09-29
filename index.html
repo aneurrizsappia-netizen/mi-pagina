@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <title>Tracker de Estudio 2025-2026 — Notion</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <style>
+    :root{--cell-size:15px;--gap:3px}
+    body{font-family:Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial; padding:18px; color:#111}
+    h2{margin:0 0 12px}
+    .controls{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;align-items:center}
+    .controls label{font-size:13px}
+    input[type=text], input[type=password], select{padding:6px 8px;border:1px solid #ddd;border-radius:6px;font-size:13px}
+    button{padding:8px 12px;border-radius:8px;border:0;background:#2563eb;color:#fff;font-weight:600;cursor:pointer}
+    .note{font-size:13px;color:#555;margin-top:8px}
+
+    .months{display:block;margin-bottom:6px}
+    .months .labels{margin-left:50px;position:relative;height:18px}
+    .month-label{font-size:11px;position:absolute;top:0}
+
+    .heatmap{display:block}
+    .heatmap-row{display:grid;grid-template-columns:50px;align-items:center}
+    .row-inner{display:grid;grid-auto-flow:column;grid-auto-columns:var(--cell-size);gap:var(--gap);align-items:center;margin-bottom:4px;margin-left:50px}
+    .day-label{font-size:11px;text-align:right;padding-right:6px;color:#333;display:inline-block;width:44px}
+    .cell{width:var(--cell-size);height:var(--cell-size);background:#fff;border-radius:3px;border:1px solid rgba(0,0,0,0.04)}
+
+    /* niveles de color */
+    .level-0{background:#fff}
+    .level-1{background:#a0c4ff} /* 1-60 min */
+    .level-2{background:#4361ee} /* 61-180 min */
+    .level-3{background:#7b2cbf} /* 181-240 min */
+    .level-4{background:#ff4d94} /* >240 min */
+
+    .legend{display:flex;gap:8px;align-items:center;margin-top:10px;font-size:13px}
+    .legend .swatch{width:16px;height:16px;border-radius:3px;border:1px solid rgba(0,0,0,0.06)}
+
+    .status{margin-top:10px;font-size:13px;color:#333}
+
+    /* responsive */
+    @media (max-width:700px){:root{--cell-size:12px}}
+  </style>
+</head>
+<body>
+  <h2>Tracker de Estudio — Curso 2025-2026</h2>
+
+  <div class="controls">
+    <div style="display:flex;flex-direction:column;gap:6px;">
+      <label>Token de integración de Notion (Internal Integration Token)</label>
+      <input id="notion-token" type="password" placeholder="secret_xxx...">
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:6px;">
+      <label>ID de la base de datos de Notion</label>
+      <input id="notion-db" type="text" placeholder="Introduce el database id (sin guiones o con guiones)">
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:6px;min-width:160px">
+      <label>Nombre de la propiedad fecha</label>
+      <input id="prop-date" type="text" value="Date">
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:6px;min-width:160px">
+      <label>Nombre de la propiedad duración (minutos u horas)</label>
+      <input id="prop-duration" type="text" value="Minutes">
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:6px;min-width:160px">
+      <label style="font-size:11px">Interpretar número como horas?</label>
+      <select id="number-is-hours"><option value="false">No — número = minutos (por defecto)</option><option value="true">Sí — número = horas</option></select>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:6px;">
+      <label style="visibility:hidden">bot</label>
+      <button id="load-notion">Cargar desde Notion</button>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:6px;">
+      <label style="font-size:11px">O carga un CSV (date,minutes)</label>
+      <input id="csv-file" type="file" accept="text/csv">
+    </div>
+  </div>
+
+  <div class="note">Notas rápidas: crea una integración en Notion y comparte tu base de datos con ella. Si la API bloquea la petición por CORS en el navegador, verás un error — en ese caso puedes subir un CSV como alternativa o usar el pequeño proxy serverless que te puedo pasar.</div>
+
+  <!-- meses (se generan dinámicamente) -->
+  <div class="months" id="months-container"><div class="labels" id="months-labels"></div></div>
+
+  <!-- heatmap -->
+  <div class="heatmap" id="heatmap"></div>
+
+  <div class="legend">
+    <div class="swatch level-0"></div><div>0 min</div>
+    <div class="swatch level-1"></div><div>1–60 min</div>
+    <div class="swatch level-2"></div><div>61–180 min (1–3 h)</div>
+    <div class="swatch level-3"></div><div>181–240 min (3–4 h)</div>
+    <div class="swatch level-4"></div><div>&gt;240 min (&gt;4 h)</div>
+  </div>
+
+  <div class="status" id="status">Estado: esperando acción...</div>
+
+  <script>
+    // CONFIG: curso 2025-09-01  ->  2026-08-31
+    const COURSE_START = new Date(2025,8,1); // Sept 1, 2025 (months 0-indexed)
+    const COURSE_END   = new Date(2026,7,31); // Aug 31, 2026
+
+    const CELL_SIZE = 15; // no hace falta usarlo en cálculos (CSS controla), pero lo dejamos
+
+    // Utils
+    function addDays(d, days){ const x = new Date(d); x.setDate(x.getDate()+days); return x; }
+    function daysBetween(a,b){ return Math.round((a - b) / 86400000); }
+    function formatDate(d){ const yyyy = d.getFullYear(); const mm = String(d.getMonth()+1).padStart(2,'0'); const dd = String(d.getDate()).padStart(2,'0'); return `${yyyy}-${mm}-${dd}` }
+
+    // Construye la cuadrícula semanal empezando por el lunes anterior al inicio del curso
+    let startMonday, totalWeeks;
+    function buildSkeleton(){
+      // calcular el lunes anterior o igual al inicio del curso
+      const offsetToMonday = (COURSE_START.getDay() + 6) % 7; // Mon => 0
+      startMonday = addDays(COURSE_START, -offsetToMonday);
+      const totalDays = daysBetween(COURSE_END, startMonday) + 1;
+      totalWeeks = Math.ceil(totalDays / 7);
+
+      // crear etiquetas de meses entre COURSE_START y COURSE_END
+      const monthsLabels = document.getElementById('months-labels');
+      monthsLabels.innerHTML = '';
+      // lista de primeros de mes en el rango
+      const months = [];
+      let m = new Date(COURSE_START.getFullYear(), COURSE_START.getMonth(), 1);
+      while(m <= COURSE_END){ months.push(new Date(m)); m.setMonth(m.getMonth()+1); }
+      // crear una etiqueta por mes posicionada según semana
+      months.forEach(firstOfMonth =>{
+        const weekIndex = Math.floor(daysBetween(firstOfMonth, startMonday)/7);
+        const span = document.createElement('div');
+        span.className = 'month-label';
+        const monthNames = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
+        span.textContent = monthNames[firstOfMonth.getMonth()] + ' ' + firstOfMonth.getFullYear();
+        span.style.left = `calc(${weekIndex} * var(--cell-size) + ${weekIndex} * var(--gap))`;
+        monthsLabels.appendChild(span);
+      });
+
+      // construir filas por día de la semana
+      const heatmap = document.getElementById('heatmap');
+      heatmap.innerHTML = '';
+      const days = ['Lun','Mar','Mié','Jue','Vie','Sáb','Dom'];
+      for(let weekday=0; weekday<7; weekday++){
+        const row = document.createElement('div');
+        row.className = 'heatmap-row';
+        const rowInner = document.createElement('div');
+        rowInner.className = 'row-inner';
+        const label = document.createElement('div');
+        label.className = 'day-label';
+        label.textContent = days[weekday];
+        row.appendChild(label);
+
+        for(let w=0; w<totalWeeks; w++){
+          const cell = document.createElement('div');
+          cell.className = 'cell level-0';
+          const date = addDays(startMonday, w*7 + weekday);
+          cell.dataset.iso = formatDate(date);
+          if(date < COURSE_START || date > COURSE_END){
+            cell.style.opacity = '0.15';
+            cell.title = `${cell.dataset.iso} (fuera del curso)`;
+          } else {
+            cell.title = `${cell.dataset.iso}: 0 min`;
+          }
+          rowInner.appendChild(cell);
+        }
+
+        row.appendChild(rowInner);
+        heatmap.appendChild(row);
+      }
+
+      document.getElementById('status').textContent = 'Estado: cuadrícula 2025-2026 generada.';
+    }
+
+    function getLevelFromMinutes(mins){
+      if(!mins || mins <= 0) return 0;
+      if(mins <= 60) return 1; // 1-60
+      if(mins <= 180) return 2; // 61-180
+      if(mins <= 240) return 3; // 181-240
+      return 4; // >240
+    }
+
+    function applyDataMap(dataMap){
+      const allCells = document.querySelectorAll('.cell');
+      allCells.forEach(cell => {
+        const iso = cell.dataset.iso;
+        if(!iso) return;
+        const mins = dataMap[iso] || 0;
+        const level = getLevelFromMinutes(mins);
+        cell.className = 'cell level-' + level;
+        if(new Date(iso) < COURSE_START || new Date(iso) > COURSE_END) cell.style.opacity = '0.15'; else cell.style.opacity = '1';
+        cell.title = `${iso}: ${mins} min`;
+      });
+      document.getElementById('status').textContent = 'Estado: heatmap actualizado.';
+    }
+
+    // ---------------- Notion fetching ----------------
+    async function fetchNotionDatabase(token, databaseId){
+      if(!token || !databaseId) throw new Error('Faltan token o database id');
+      const baseUrl = `https://api.notion.com/v1/databases/${databaseId}/query`;
+      let hasMore = true;
+      let startCursor = undefined;
+      const pages = [];
+      while(hasMore){
+        const body = {page_size:100};
+        if(startCursor) body.start_cursor = startCursor;
+        const resp = await fetch(baseUrl, {
+          method: 'POST',
+          headers: {
+            'Authorization': 'Bearer ' + token,
+            'Notion-Version': '2022-06-28',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(body)
+        });
+        if(!resp.ok){
+          const text = await resp.text();
+          throw new Error(`Error Notion API: ${resp.status} ${resp.statusText} — ${text}`);
+        }
+        const data = await resp.json();
+        pages.push(...data.results);
+        hasMore = data.has_more;
+        startCursor = data.next_cursor;
+      }
+      return pages;
+    }
+
+    // Parse página Notion -> date and minutes
+    function extractDateAndMinutes(page, datePropName, durationPropName, numberIsHours){
+      const props = page.properties || {};
+      const dateProp = props[datePropName];
+      const durProp = props[durationPropName];
+      let dateStr = null;
+      if(dateProp && dateProp.date && dateProp.date.start) dateStr = dateProp.date.start;
+      else if(page.created_time) dateStr = page.created_time;
+
+      if(!dateStr) return null;
+      const date = new Date(dateStr);
+      // parse minutes from duration property
+      let minutes = 0;
+      if(durProp){
+        // number
+        if(typeof durProp.number === 'number'){
+          minutes = numberIsHours ? Math.round(durProp.number * 60) : Math.round(durProp.number);
+        }
+        // rich_text
+        else if(durProp.rich_text && durProp.rich_text.length){
+          const txt = durProp.rich_text.map(t=>t.plain_text).join(' ');
+          minutes = parseDurationText(txt, numberIsHours);
+        }
+        // formula (number)
+        else if(durProp.type === 'formula' && durProp.formula && typeof durProp.formula.number === 'number'){
+          minutes = numberIsHours ? Math.round(durProp.formula.number * 60) : Math.round(durProp.formula.number);
+        }
+      }
+      return {date: formatDate(date), minutes};
+    }
+
+    function parseDurationText(txt, numberIsHours){
+      if(!txt) return 0;
+      txt = txt.trim().toLowerCase();
+      // formatos comunes: "2:30", "2h30", "150" (número)
+      const hhmm = txt.match(/(\d+)\s*[:h]\s*(\d+)/);
+      if(hhmm){ const h = parseInt(hhmm[1],10); const m = parseInt(hhmm[2],10); return h*60 + m; }
+      const hrs = txt.match(/(\d+(?:[.,]\d+)?)\s*h/);
+      if(hrs){ const hnum = parseFloat(hrs[1].replace(',', '.')); return Math.round(hnum * 60); }
+      const mins = txt.match(/(\d+(?:[.,]\d+)?)\s*m/);
+      if(mins){ return Math.round(parseFloat(mins[1].replace(',', '.'))); }
+      const onlyNum = txt.match(/^(\d+(?:[.,]\d+)?)$/);
+      if(onlyNum){ const num = parseFloat(onlyNum[1].replace(',', '.')); return numberIsHours ? Math.round(num * 60) : Math.round(num); }
+      return 0;
+    }
+
+    // Cargar desde Notion y aplicar
+    async function loadFromNotion(){
+      const token = document.getElementById('notion-token').value.trim();
+      const dbId = document.getElementById('notion-db').value.trim();
+      const dateProp = document.getElementById('prop-date').value.trim() || 'Date';
+      const durProp = document.getElementById('prop-duration').value.trim() || 'Minutes';
+      const numberIsHours = document.getElementById('number-is-hours').value === 'true';
+      if(!token || !dbId){ alert('Introduce token y database id.'); return; }
+      document.getElementById('status').textContent = 'Estado: cargando desde Notion...';
+      try{
+        const pages = await fetchNotionDatabase(token, dbId);
+        const map = {};
+        pages.forEach(p =>{
+          const rec = extractDateAndMinutes(p, dateProp, durProp, numberIsHours);
+          if(rec && rec.date){
+            if(!map[rec.date]) map[rec.date] = 0;
+            map[rec.date] += rec.minutes;
+          }
+        });
+        applyDataMap(map);
+      }catch(err){
+        console.error(err);
+        document.getElementById('status').textContent = 'Error: ' + err.message;
+        alert('Error al conectar con Notion. Puede deberse a CORS o a token/database incorrecto. Revisa la consola para más detalles.');
+      }
+    }
+
+    // CSV upload (fallback si Notion CORS)
+    function loadFromCSVFile(file){
+      const reader = new FileReader();
+      reader.onload = function(e){
+        const text = e.target.result;
+        const lines = text.split(/\r?\n/).map(l=>l.trim()).filter(l=>l);
+        const map = {};
+        lines.forEach((line, idx)=>{
+          if(idx===0 && /date/i.test(line) && /min/i.test(line)) return; // header
+          const parts = line.split(',').map(p=>p.trim());
+          if(parts.length<2) return;
+          const d = parts[0];
+          const mins = parseFloat(parts[1]) || 0;
+          // normalizar fecha a YYYY-MM-DD
+          const dd = new Date(d);
+          if(isNaN(dd)) return;
+          const iso = formatDate(dd);
+          if(!map[iso]) map[iso] = 0;
+          map[iso] += Math.round(mins);
+        });
+        applyDataMap(map);
+      };
+      reader.readAsText(file);
+    }
+
+    // setup listeners
+    document.getElementById('load-notion').addEventListener('click', ()=>{
+      loadFromNotion();
+    });
+    document.getElementById('csv-file').addEventListener('change', (e)=>{
+      const f = e.target.files[0]; if(f) loadFromCSVFile(f);
+    });
+
+    // Inicializar
+    buildSkeleton();
+
+    // Nota: La API de Notion puede bloquear peticiones directas desde el navegador (CORS).
+    // Si al intentar "Cargar desde Notion" obtienes un error CORS, puedo proporcionarte
+    // una pequeña función serverless (Vercel/Netlify) que haga la petición server-side.
+  </script>
+</body>
+</html>
